@@ -6,6 +6,8 @@ Hafta 1-3 Görev Özeti:
 - `sounddevice` ile 16 kHz mono PCM ses çerçeveleri (`AudioFrame`) üretmek.
 - Sınırlı kuyruk (ring buffer) ile sessizlikte veri birikmesini önlemek.
 - Cihaz yok, izin reddi ve cihaz kopması durumlarında standart `ErrorCode` üretmek.
+- Cihaz kopması (`device_lost`) durumunda sonsuz otomatik yeniden bağlanma döngüsü kurmadan,
+  yalnızca kullanıcı/controller yeniden `start()` çağırdığında temiz başlangıç yapmak.
 - GİZLİLİK: Ham ses verisini asla diske (.wav / .pcm) yazmamak.
 """
 
@@ -32,20 +34,33 @@ class MicrophoneAudioSource:
     def __init__(
         self,
         config: Optional[AudioConfig] = None,
-        silence_threshold: float = 0.01,
+        silence_threshold: float = 0.02,
     ) -> None:
         self._config: AudioConfig = config or AudioConfig()
-        self._silence_threshold: float = silence_threshold
+        self._silence_threshold: float = float(
+            getattr(self._config, "silence_threshold", silence_threshold)
+        )
         self._running: bool = False
         self._sequence_id: int = 0
-        self._queue: Deque[AudioFrame] = deque(maxlen=self._config.queue_max_frames)
+        self._queue: Deque[AudioFrame] = deque(maxlen=max(1, self._config.queue_max_frames))
         self._condition: threading.Condition = threading.Condition()
         self._stream: Optional[Any] = None
-        self._stream_error: Optional[ErrorCode] = None
+        self._last_error: Optional[ErrorCode] = None
 
     @property
     def is_running(self) -> bool:
         return self._running
+
+    @property
+    def last_error(self) -> Optional[ErrorCode]:
+        """Son oluşan standart mikrofon hata kodunu döndürür (yoksa `None`)."""
+        return self._last_error
+
+    @property
+    def queue_size(self) -> int:
+        """Bellekteki sınırlı halka kuyrukta bekleyen çerçeve sayısını döndürür."""
+        with self._condition:
+            return len(self._queue)
 
     def list_devices(self) -> List[Dict[str, object]]:
         """Kullanılabilir ses giriş (mikrofon) cihazlarını listeler."""
@@ -78,28 +93,38 @@ class MicrophoneAudioSource:
         return input_devices
 
     def start(self, config: Optional[AudioConfig] = None) -> None:
-        """16 kHz mono PCM RawInputStream başlatır (idempotent)."""
+        """16 kHz mono PCM RawInputStream başlatır (idempotent ve kopma sonrası temiz başlangıç)."""
         if self._running:
             return
 
         if config is not None:
             self._config = config
-            with self._condition:
-                self._queue = deque(maxlen=self._config.queue_max_frames)
+            self._silence_threshold = float(
+                getattr(self._config, "silence_threshold", self._silence_threshold)
+            )
+
+        with self._condition:
+            self._queue = deque(maxlen=max(1, self._config.queue_max_frames))
+            self._queue.clear()
+            self._last_error = None
+            self._sequence_id = 0
+
+        self._cleanup_stream()
 
         if sd is None:
+            self._last_error = ErrorCode.DEVICE_NOT_FOUND
             raise RuntimeError(ErrorCode.DEVICE_NOT_FOUND.value)
 
         devices = self.list_devices()
         if not devices:
+            self._last_error = ErrorCode.DEVICE_NOT_FOUND
             raise RuntimeError(ErrorCode.DEVICE_NOT_FOUND.value)
 
-        target_device = self._resolve_device_id(self._config.device_id, devices)
-
-        self._sequence_id = 0
-        self._stream_error = None
-        with self._condition:
-            self._queue.clear()
+        try:
+            target_device = self._resolve_device_id(self._config.device_id, devices)
+        except RuntimeError:
+            self._last_error = ErrorCode.DEVICE_NOT_FOUND
+            raise
 
         try:
             stream = sd.RawInputStream(
@@ -114,46 +139,74 @@ class MicrophoneAudioSource:
             stream.start()
         except PermissionError as exc:
             self._cleanup_stream()
+            self._last_error = ErrorCode.MIC_PERMISSION_DENIED
             raise PermissionError(ErrorCode.MIC_PERMISSION_DENIED.value) from exc
         except Exception as exc:
             self._cleanup_stream()
             msg = str(exc).lower()
             if any(token in msg for token in ("permission", "access denied", "denied", "unauthorized")):
+                self._last_error = ErrorCode.MIC_PERMISSION_DENIED
                 raise PermissionError(ErrorCode.MIC_PERMISSION_DENIED.value) from exc
+            self._last_error = ErrorCode.DEVICE_NOT_FOUND
             raise RuntimeError(ErrorCode.DEVICE_NOT_FOUND.value) from exc
 
         self._stream = stream
         self._running = True
 
     def stop(self) -> None:
-        """Ses akışını güvenli biçimde durdurur ve bellekteki kuyruğu temizler."""
+        """Ses akışını güvenli biçimde durdurur, kaynakları serbest bırakır ve kuyruğu temizler."""
         self._running = False
         self._cleanup_stream()
         with self._condition:
             self._queue.clear()
             self._condition.notify_all()
 
+    def simulate_device_lost(self) -> None:
+        """Dinleme sırasında mikrofon kopması (`device_lost`) durumunu kontrollü test etmek için tetikler."""
+        with self._condition:
+            if not self._running:
+                return
+            self._last_error = ErrorCode.DEVICE_LOST
+            self._condition.notify_all()
+
     def read_frame(self, timeout_ms: int = 200) -> Optional[AudioFrame]:
         """Kuyruktan sıradaki `AudioFrame` nesnesini döndürür (yoksa `None`)."""
-        if not self._running:
+        if not self._running and self._last_error != ErrorCode.DEVICE_LOST:
             return None
 
-        deadline = time.monotonic() + max(0.0, timeout_ms / 1000.0)
+        frame_duration_ms = max(1, int(self._config.frame_duration_ms))
+        allow_blocking_wait = timeout_ms >= frame_duration_ms
+        deadline = time.monotonic() + (max(0.0, timeout_ms / 1000.0) if allow_blocking_wait else 0.0)
+        lost_detected = False
+
         with self._condition:
-            while not self._queue and self._running and self._stream_error is None:
+            while (
+                allow_blocking_wait
+                and not self._queue
+                and self._running
+                and self._last_error is None
+                and (self._stream is None or getattr(self._stream, "active", True))
+            ):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
                 self._condition.wait(timeout=remaining)
 
-            if self._stream_error == ErrorCode.DEVICE_LOST or (
-                self._running and self._stream is not None and not getattr(self._stream, "active", True)
+            if self._last_error == ErrorCode.DEVICE_LOST or (
+                self._running
+                and self._stream is not None
+                and not getattr(self._stream, "active", True)
             ):
+                self._last_error = ErrorCode.DEVICE_LOST
                 self._running = False
-                self._cleanup_stream()
                 self._queue.clear()
-                raise RuntimeError(ErrorCode.DEVICE_LOST.value)
+                lost_detected = True
 
+        if lost_detected:
+            self._cleanup_stream()
+            raise RuntimeError(ErrorCode.DEVICE_LOST.value)
+
+        with self._condition:
             if not self._running:
                 return None
 
@@ -202,16 +255,36 @@ class MicrophoneAudioSource:
 
         if status:
             status_text = str(status).lower()
-            if any(err_word in status_text for err_word in ("underflow", "aborted", "device", "disconnected")):
+            if any(
+                err_word in status_text
+                for err_word in ("underflow", "aborted", "device", "disconnected", "lost", "closed")
+            ):
                 with self._condition:
-                    self._stream_error = ErrorCode.DEVICE_LOST
+                    self._last_error = ErrorCode.DEVICE_LOST
                     self._condition.notify_all()
+                return
 
-        pcm_bytes = bytes(indata)
+        try:
+            pcm_bytes = bytes(indata)
+        except Exception:
+            with self._condition:
+                self._last_error = ErrorCode.DEVICE_LOST
+                self._condition.notify_all()
+            return
+
+        if not pcm_bytes:
+            with self._condition:
+                self._last_error = ErrorCode.DEVICE_LOST
+                self._condition.notify_all()
+            return
+
         rms_level = self._calculate_rms_int16(pcm_bytes)
         is_silence = rms_level < self._silence_threshold
 
         with self._condition:
+            if not self._running or self._last_error == ErrorCode.DEVICE_LOST:
+                return
+
             self._sequence_id += 1
             frame = AudioFrame(
                 pcm_bytes=pcm_bytes,
@@ -230,7 +303,7 @@ class MicrophoneAudioSource:
         """Akış beklenmedik şekilde sonlandığında (örn. mikrofon çıkarıldığında) tetiklenir."""
         with self._condition:
             if self._running:
-                self._stream_error = ErrorCode.DEVICE_LOST
+                self._last_error = ErrorCode.DEVICE_LOST
             self._condition.notify_all()
 
     def _cleanup_stream(self) -> None:
