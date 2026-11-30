@@ -39,7 +39,9 @@ class AllowlistCommandMatcher:
                 reason="Komut modu kapalı (yalnızca dikte modu aktif).",
             )
 
-        if confidence is not None and confidence < self._min_confidence:
+        if confidence is not None and (
+            not 0.0 <= confidence <= 1.0 or confidence < self._min_confidence
+        ):
             return CommandIntent(
                 matched=False,
                 raw_text=normalized.raw_text,
@@ -68,5 +70,5 @@ class AllowlistCommandMatcher:
             command_id=spec.command_id,
             requires_confirmation=spec.requires_confirmation,
             confidence=confidence,
-            reason=f"İzinli komut eşleşti; Hafta 1 kapsamında çalıştırılmadı: {spec.phrase}",
+            reason=f"İzinli komut eşleşti: {spec.phrase}",
         )
