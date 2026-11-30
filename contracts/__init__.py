@@ -16,6 +16,7 @@ from contracts.models import (
     AppEvent,
     AudioConfig,
     AudioFrame,
+    AudioHealthMetrics,
     CommandId,
     CommandIntent,
     CommandResult,
@@ -24,6 +25,7 @@ from contracts.models import (
     ListeningState,
     NormalizedText,
     RecognitionResult,
+    RecognitionStats,
 )
 
 __all__ = [
@@ -33,6 +35,7 @@ __all__ = [
     "AppEvent",
     "AudioConfig",
     "AudioFrame",
+    "AudioHealthMetrics",
     "AudioSourceProtocol",
     "CommandExecutorProtocol",
     "CommandId",
@@ -44,5 +47,6 @@ __all__ = [
     "ListeningState",
     "NormalizedText",
     "RecognitionResult",
+    "RecognitionStats",
     "SpeechRecognizerProtocol",
 ]

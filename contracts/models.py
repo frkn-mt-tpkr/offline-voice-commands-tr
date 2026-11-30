@@ -12,10 +12,10 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 
-CONTRACT_VERSION = "1.0.0"
+CONTRACT_VERSION = "1.1.0"
 
 
 class ErrorCode(str, Enum):
@@ -101,6 +101,9 @@ class AudioConfig:
     frame_duration_ms: int = 100
     queue_max_frames: int = 50
     device_id: Optional[int | str] = None
+    silence_threshold: float = 0.02
+    vad_hangover_frames: int = 3
+    clip_threshold: float = 0.98
 
     @property
     def frames_per_buffer(self) -> int:
@@ -118,6 +121,26 @@ class AudioFrame:
     rms_level: float = 0.0
     is_silence: bool = False
     timestamp_ms: int = field(default_factory=now_ms)
+    peak_level: float = 0.0
+    is_clipped: bool = False
+    noise_floor_rms: float = 0.0
+    snr_db: Optional[float] = None
+    voice_active: bool = False
+
+
+@dataclass(frozen=True)
+class AudioHealthMetrics:
+    """K1 ses yakalama hattının canlı akustik ve kuyruk sağlığı telemetrisi."""
+
+    noise_floor_rms: float = 0.0
+    avg_rms: float = 0.0
+    peak_rms: float = 0.0
+    snr_db: Optional[float] = None
+    clipping_ratio: float = 0.0
+    dropped_frames: int = 0
+    silence_ratio: float = 0.0
+    total_frames: int = 0
+    calibrated: bool = False
 
 
 @dataclass(frozen=True)
@@ -140,10 +163,26 @@ class RecognitionResult:
     error_code: Optional[ErrorCode] = None
     error_message: Optional[str] = None
     timestamp_ms: int = field(default_factory=now_ms)
+    word_confidences: Tuple[Tuple[str, float], ...] = ()
+    min_word_confidence: Optional[float] = None
+    latency_ms: Optional[float] = None
+    rtf: Optional[float] = None
 
     @property
     def is_error(self) -> bool:
         return self.error_code is not None
+
+
+@dataclass(frozen=True)
+class RecognitionStats:
+    """K2 konuşma tanıma modülü performans ve güven istatistikleri."""
+
+    processed_frames: int = 0
+    utterances_count: int = 0
+    low_confidence_count: int = 0
+    avg_latency_ms: float = 0.0
+    p95_latency_ms: float = 0.0
+    avg_rtf: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -159,6 +198,8 @@ class CommandIntent:
     error_code: Optional[ErrorCode] = None
     reason: str = ""
     timestamp_ms: int = field(default_factory=now_ms)
+    near_miss_hint: Optional[str] = None
+    similarity_score: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -181,6 +222,8 @@ class CommandResult:
     message: str = ""
     error_code: Optional[ErrorCode] = None
     timestamp_ms: int = field(default_factory=now_ms)
+    cooldown_blocked: bool = False
+    undo_available: bool = False
 
 
 @dataclass(frozen=True)

@@ -38,5 +38,65 @@
     "son kelimeyi sil",
     "komut çalıştır",
     "merhaba nasılsın"
+  ],
+  "near_miss_phrases": [
+    {
+      "input": "metni hemen temizle",
+      "expected_matched": false,
+      "expected_error": "unknown_command",
+      "expected_near_miss_target": "metni temizle"
+    },
+    {
+      "input": "metni şimdi kaydet",
+      "expected_matched": false,
+      "expected_error": "unknown_command",
+      "expected_near_miss_target": "metni kaydet"
+    },
+    {
+      "input": "son cümleyi kaldır",
+      "expected_matched": false,
+      "expected_error": "unknown_command",
+      "expected_near_miss_target": "son cümleyi sil"
+    },
+    {
+      "input": "dinlemeyi kapat",
+      "expected_matched": false,
+      "expected_error": "unknown_command",
+      "expected_near_miss_target": "dinlemeyi durdur"
+    },
+    {
+      "input": "yazıyı temizle",
+      "expected_matched": false,
+      "expected_error": "unknown_command",
+      "expected_near_miss_target": "metni temizle"
+    },
+    {
+      "input": "metni dosyaya kaydet",
+      "expected_matched": false,
+      "expected_error": "unknown_command",
+      "expected_near_miss_target": "metni kaydet"
+    }
+  ],
+  "tricky_turkish_normalization_20": [
+    {"input": "DİNLEMEYİ   DURDUR!", "expected": "dinlemeyi durdur"},
+    {"input": "i\u0307STANBUL IŞIKLARI", "expected": "istanbul ışıkları"},
+    {"input": "SON   CÜMLEYİ   SİL...", "expected": "son cümleyi sil"},
+    {"input": "  \"Metni Temizle\"  ", "expected": "metni temizle"},
+    {"input": "METNİ-KAYDET?!", "expected": "metni kaydet"},
+    {"input": "KÂĞIT VE KALEM", "expected": "kağıt ve kalem"},
+    {"input": "RÜZGÂR HÂLÂ ESİYOR", "expected": "rüzgar hala esiyor"},
+    {"input": "ÖĞRENCİLERİN ÇOĞU GELDİ,", "expected": "öğrencilerin çoğu geldi"},
+    {"input": "ISPARTA'DAN İZMİR'E", "expected": "ıspartadan izmire"},
+    {"input": "16   KHZ   SES   AKIŞI", "expected": "16 khz ses akışı"},
+    {"input": "dinlemeyi\tdurdur\n", "expected": "dinlemeyi durdur"},
+    {"input": "¡¡¡METNİ   KAYDET!!!", "expected": "metni kaydet"},
+    {"input": "ŞİMDİ   KONUŞMAYA   BAŞLA...", "expected": "şimdi konuşmaya başla"},
+    {"input": "ÇEVRİMDIŞI   TÜRKÇE   TANIMA", "expected": "çevrimdışı türkçe tanıma"},
+    {"input": "GÜVENLİ   KOMUT   MODU;", "expected": "güvenli komut modu"},
+    {"input": "   ...   ", "expected": ""},
+    {"input": "İLGİNÇ BİR İFADE", "expected": "ilginç bir ifade"},
+    {"input": "ILIK SU İÇTİM", "expected": "ılık su içtim"},
+    {"input": "(Son Cümleyi Sil)", "expected": "son cümleyi sil"},
+    {"input": "metni   metni temizle", "expected": "metni temizle"}
   ]
 }
