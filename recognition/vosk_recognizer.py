@@ -6,23 +6,34 @@ Hafta 1-3 Görev Özeti:
 - Vosk Türkçe modelini yapılandırma üzerinden yüklemek (sabit model yolu kullanılmaz).
 - Model klasörü yoksa çökmeden `ErrorCode.MODEL_MISSING` döndürmek.
 - 3 fixture WAV dosyasını ve canlı `AudioFrame` akışını kısmi/nihai metne çevirmek.
-- Türkçe normalizasyon (`İ->i`, `I->ı`) ve düşük güven (`low_confidence`) kontrolü yapmak.
+- Kelime bazlı en zayıf halka güven denetimi (`word_confidences`, `min_word_confidence`).
+- Kısmi metin titreme (flicker/stability) filtresi.
+- Gelişmiş Türkçe normalizasyon (`İ->i`, `I->ı`, şapkalı harfler, kesme/tire, kelime tekrarı daraltma).
+- Performans profilleme (`latency_ms`, `rtf` ve `get_stats() -> RecognitionStats`).
 """
 
 from __future__ import annotations
 
 import json
 import os
+import time
 import wave
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from contracts.models import (
     AudioFrame,
     ErrorCode,
     NormalizedText,
     RecognitionResult,
+    RecognitionStats,
 )
-from recognition.fake_recognizer import normalize_turkish_text
+from recognition.normalization import (
+    PartialStabilityFilter,
+    RecognitionMetricsTracker,
+    compute_min_word_threshold,
+    evaluate_confidence_guard,
+    normalize_turkish_text,
+)
 
 try:
     from vosk import KaldiRecognizer, Model, SetLogLevel
@@ -45,6 +56,9 @@ class VoskSpeechRecognizer:
         model_path: Optional[str] = None,
         sample_rate: int = 16000,
         min_confidence: float = 0.65,
+        min_word_threshold: Optional[float] = None,
+        partial_stability_frames: int = 2,
+        min_partial_length: int = 2,
     ) -> None:
         self._model_path: str = (
             model_path
@@ -53,15 +67,28 @@ class VoskSpeechRecognizer:
         )
         self._sample_rate: int = sample_rate
         self._min_confidence: float = min_confidence
+        self._min_word_threshold: float = compute_min_word_threshold(
+            min_confidence=min_confidence,
+            min_word_threshold=min_word_threshold,
+        )
         self._model: Any = None
         self._recognizer: Any = None
         self._loaded: bool = False
-        self._last_partial_text: str = ""
+        self._partial_filter = PartialStabilityFilter(
+            stability_frames=partial_stability_frames,
+            min_partial_length=min_partial_length,
+        )
+        self._metrics = RecognitionMetricsTracker()
 
     @property
     def is_loaded(self) -> bool:
         """Modelin başarıyla yüklenip yüklenmediğini döndürür."""
         return self._loaded
+
+    @property
+    def min_word_threshold(self) -> float:
+        """En zayıf kelime için aktif alt güven eşiğini döndürür."""
+        return self._min_word_threshold
 
     def load_model(self, model_path: Optional[str] = None) -> bool:
         """Vosk Türkçe modelini verilen veya yapılandırılan yoldan yükler ve doğrular."""
@@ -73,14 +100,14 @@ class VoskSpeechRecognizer:
             self._loaded = False
             self._model = None
             self._recognizer = None
-            self._last_partial_text = ""
+            self._partial_filter.reset()
             return False
 
         if not os.path.isdir(target_path):
             self._loaded = False
             self._model = None
             self._recognizer = None
-            self._last_partial_text = ""
+            self._partial_filter.reset()
             return False
 
         try:
@@ -91,13 +118,13 @@ class VoskSpeechRecognizer:
             if hasattr(self._recognizer, "SetWords"):
                 self._recognizer.SetWords(True)
             self._loaded = True
-            self._last_partial_text = ""
+            self._partial_filter.reset()
             return True
         except Exception:
             self._loaded = False
             self._model = None
             self._recognizer = None
-            self._last_partial_text = ""
+            self._partial_filter.reset()
             return False
 
     def _ensure_model_loaded(self) -> bool:
@@ -108,7 +135,12 @@ class VoskSpeechRecognizer:
             return self.load_model(self._model_path)
         return False
 
-    def _missing_model_result(self, detail: Optional[str] = None) -> RecognitionResult:
+    def _missing_model_result(
+        self,
+        detail: Optional[str] = None,
+        latency_ms: Optional[float] = None,
+        rtf: Optional[float] = None,
+    ) -> RecognitionResult:
         msg = (
             detail
             or "Vosk Türkçe dil modeli bulunamadı. Lütfen README adımlarını izleyin."
@@ -120,50 +152,66 @@ class VoskSpeechRecognizer:
             normalized=None,
             error_code=ErrorCode.MODEL_MISSING,
             error_message=msg,
+            word_confidences=(),
+            min_word_confidence=None,
+            latency_ms=latency_ms,
+            rtf=rtf,
         )
 
     @staticmethod
-    def _extract_word_confidences(payload: Dict[str, Any]) -> List[float]:
+    def _extract_word_confidences(
+        payload: Dict[str, Any],
+    ) -> List[Tuple[str, float]]:
         words = payload.get("result")
         if not isinstance(words, list):
             return []
-        confidences: List[float] = []
+        pairs: List[Tuple[str, float]] = []
         for item in words:
-            if isinstance(item, dict) and "conf" in item:
-                try:
-                    confidences.append(float(item["conf"]))
-                except (TypeError, ValueError):
-                    continue
-        return confidences
+            if not isinstance(item, dict):
+                continue
+            word = str(item.get("word", "")).strip()
+            if not word or "conf" not in item:
+                continue
+            try:
+                conf = round(float(item["conf"]), 4)
+            except (TypeError, ValueError):
+                continue
+            pairs.append((word, conf))
+        return pairs
 
     def _build_recognition_result(
         self,
         raw_text: str,
         is_final: bool,
-        confidences: Optional[List[float]] = None,
+        word_confidences: Optional[Sequence[Tuple[str, float]]] = None,
+        latency_ms: Optional[float] = None,
+        rtf: Optional[float] = None,
     ) -> RecognitionResult:
         cleaned_raw = raw_text.strip()
         norm = self.normalize_turkish(cleaned_raw)
 
+        word_conf_tuple: Tuple[Tuple[str, float], ...] = tuple(
+            (str(w).strip(), round(float(c), 4))
+            for w, c in (word_confidences or ())
+            if str(w).strip()
+        )
+
         avg_conf: Optional[float] = None
-        if confidences:
-            avg_conf = round(sum(confidences) / len(confidences), 4)
+        if word_conf_tuple:
+            avg_conf = round(
+                sum(c for _, c in word_conf_tuple) / len(word_conf_tuple), 4
+            )
         elif is_final and cleaned_raw:
             avg_conf = 1.0
 
-        err_code: Optional[ErrorCode] = None
-        err_msg: Optional[str] = None
-        if (
-            is_final
-            and cleaned_raw
-            and avg_conf is not None
-            and avg_conf < self._min_confidence
-        ):
-            err_code = ErrorCode.LOW_CONFIDENCE
-            err_msg = (
-                f"Ses yeterince net anlaşılamadı "
-                f"(güven={avg_conf:.2f} < eşik={self._min_confidence:.2f})."
-            )
+        min_word_conf, err_code, err_msg = evaluate_confidence_guard(
+            word_confidences=word_conf_tuple,
+            avg_confidence=avg_conf,
+            min_confidence=self._min_confidence,
+            min_word_threshold=self._min_word_threshold,
+            is_final=is_final,
+            cleaned_text=cleaned_raw,
+        )
 
         return RecognitionResult(
             text=cleaned_raw,
@@ -172,12 +220,56 @@ class VoskSpeechRecognizer:
             normalized=norm,
             error_code=err_code,
             error_message=err_msg,
+            word_confidences=word_conf_tuple,
+            min_word_confidence=min_word_conf,
+            latency_ms=latency_ms,
+            rtf=rtf,
+        )
+
+    def evaluate_word_confidences(
+        self,
+        word_confidences: Sequence[Tuple[str, float]],
+        raw_text: Optional[str] = None,
+        is_final: bool = True,
+        latency_ms: Optional[float] = None,
+        rtf: Optional[float] = None,
+    ) -> RecognitionResult:
+        """
+        Verilen `(kelime, conf)` çiftleri üzerinde ortalama ve en zayıf halka
+        güven denetimini çalıştırarak `RecognitionResult` üretir.
+        """
+        text = (
+            raw_text
+            if raw_text is not None
+            else " ".join(str(w).strip() for w, _ in word_confidences if str(w).strip())
+        )
+        return self._build_recognition_result(
+            raw_text=text,
+            is_final=is_final,
+            word_confidences=word_confidences,
+            latency_ms=latency_ms,
+            rtf=rtf,
         )
 
     def accept_frame(self, frame: AudioFrame) -> Optional[RecognitionResult]:
-        """Canlı ses çerçevesini işler; kısmi veya nihai RecognitionResult döndürür."""
+        """Canlı ses çerçevesini işler; kararlı kısmi veya nihai RecognitionResult döndürür."""
+        t0 = time.perf_counter()
+        audio_duration_s = (
+            len(frame.pcm_bytes) / float(frame.sample_rate * frame.channels * 2)
+            if frame.pcm_bytes and frame.sample_rate > 0 and frame.channels > 0
+            else 0.0
+        )
+
         if not self._ensure_model_loaded():
-            return self._missing_model_result()
+            elapsed_s = time.perf_counter() - t0
+            return self._missing_model_result(
+                latency_ms=round(elapsed_s * 1000.0, 3),
+                rtf=(
+                    round(elapsed_s / audio_duration_s, 4)
+                    if audio_duration_s > 0
+                    else None
+                ),
+            )
 
         if not frame.pcm_bytes:
             return None
@@ -187,59 +279,115 @@ class VoskSpeechRecognizer:
             if not is_endpoint and len(frame.pcm_bytes) < (self._sample_rate // 10) * 2:
                 # Kısa son çerçeve (ör. WAV akışı sonu) sonrasında Kaldi endpoint algılaması için
                 # sessizlik tamponu besle
-                if self._recognizer.AcceptWaveform(b"\x00" * 16000):
+                silence_pad = b"\x00" * 16000
+                if frame.sample_rate > 0 and frame.channels > 0:
+                    audio_duration_s += len(silence_pad) / float(
+                        frame.sample_rate * frame.channels * 2
+                    )
+                if self._recognizer.AcceptWaveform(silence_pad):
                     is_endpoint = True
+
             if is_endpoint:
-                self._last_partial_text = ""
+                self._partial_filter.reset()
                 payload = json.loads(self._recognizer.Result() or "{}")
                 text = str(payload.get("text", "")).strip()
+                elapsed_s = time.perf_counter() - t0
+                latency_ms = round(elapsed_s * 1000.0, 3)
+                rtf = (
+                    round(elapsed_s / audio_duration_s, 4)
+                    if audio_duration_s > 0
+                    else None
+                )
+                self._metrics.record_frame(latency_ms=latency_ms, rtf=rtf)
+
                 if not text:
                     return None
                 norm_check = self.normalize_turkish(text)
                 if not norm_check.normalized_text:
                     return None
-                confs = self._extract_word_confidences(payload)
-                return self._build_recognition_result(
+
+                word_confs = self._extract_word_confidences(payload)
+                result = self._build_recognition_result(
                     raw_text=text,
                     is_final=True,
-                    confidences=confs,
+                    word_confidences=word_confs,
+                    latency_ms=latency_ms,
+                    rtf=rtf,
                 )
+                self._metrics.record_utterance(
+                    is_low_confidence=(result.error_code == ErrorCode.LOW_CONFIDENCE),
+                    record_timing=False,
+                )
+                return result
 
             if frame.is_silence:
+                elapsed_s = time.perf_counter() - t0
+                latency_ms = round(elapsed_s * 1000.0, 3)
+                rtf = (
+                    round(elapsed_s / audio_duration_s, 4)
+                    if audio_duration_s > 0
+                    else None
+                )
+                self._metrics.record_frame(latency_ms=latency_ms, rtf=rtf)
                 return None
 
             partial_payload = json.loads(self._recognizer.PartialResult() or "{}")
             partial_text = str(partial_payload.get("partial", "")).strip()
-            if not partial_text or partial_text == self._last_partial_text:
-                return None
-
             norm_partial = self.normalize_turkish(partial_text)
-            if not norm_partial.normalized_text:
+            emitted_partial = self._partial_filter.filter(
+                partial_text, norm_partial.normalized_text
+            )
+
+            elapsed_s = time.perf_counter() - t0
+            latency_ms = round(elapsed_s * 1000.0, 3)
+            rtf = (
+                round(elapsed_s / audio_duration_s, 4)
+                if audio_duration_s > 0
+                else None
+            )
+            self._metrics.record_frame(latency_ms=latency_ms, rtf=rtf)
+
+            if emitted_partial is None:
                 return None
 
-            self._last_partial_text = partial_text
             return self._build_recognition_result(
-                raw_text=partial_text,
+                raw_text=emitted_partial,
                 is_final=False,
-                confidences=None,
+                word_confidences=None,
+                latency_ms=latency_ms,
+                rtf=rtf,
             )
         except Exception as exc:
-            self._last_partial_text = ""
+            self._partial_filter.reset()
+            elapsed_s = time.perf_counter() - t0
+            latency_ms = round(elapsed_s * 1000.0, 3)
+            rtf = (
+                round(elapsed_s / audio_duration_s, 4)
+                if audio_duration_s > 0
+                else None
+            )
+            self._metrics.record_frame(latency_ms=latency_ms, rtf=rtf)
             return RecognitionResult(
                 text="",
                 is_final=True,
                 error_code=ErrorCode.LOW_CONFIDENCE,
                 error_message=f"Ses çerçevesi işlenemedi: {exc}",
+                latency_ms=latency_ms,
+                rtf=rtf,
             )
 
     def transcribe_wav_file(self, wav_path: str) -> RecognitionResult:
-        """Fixture WAV dosyasını çevrimdışı olarak metne çevirir."""
+        """Fixture WAV dosyasını çevrimdışı olarak metne çevirir ve gecikme/RTF ölçer."""
+        t0 = time.perf_counter()
         if not self._ensure_model_loaded():
-            return self._missing_model_result()
+            return self._missing_model_result(
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            )
 
         if not wav_path or not os.path.isfile(wav_path):
             return self._missing_model_result(
-                f"Fixture WAV dosyası bulunamadı: {wav_path}"
+                f"Fixture WAV dosyası bulunamadı: {wav_path}",
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
             )
 
         try:
@@ -247,8 +395,13 @@ class VoskSpeechRecognizer:
                 channels = wf.getnchannels()
                 sample_width = wf.getsampwidth()
                 frame_rate = wf.getframerate()
+                total_frames = wf.getnframes()
+                audio_duration_s = (
+                    total_frames / float(frame_rate) if frame_rate > 0 else 0.0
+                )
 
                 if channels != 1 or sample_width != 2:
+                    elapsed_s = time.perf_counter() - t0
                     return RecognitionResult(
                         text="",
                         is_final=True,
@@ -257,6 +410,12 @@ class VoskSpeechRecognizer:
                             f"Desteklenmeyen WAV formatı (kanal={channels}, "
                             f"örnek genişliği={sample_width} bayt). 16-bit mono PCM bekleniyor."
                         ),
+                        latency_ms=round(elapsed_s * 1000.0, 3),
+                        rtf=(
+                            round(elapsed_s / audio_duration_s, 4)
+                            if audio_duration_s > 0
+                            else None
+                        ),
                     )
 
                 file_recognizer = KaldiRecognizer(self._model, float(frame_rate))
@@ -264,7 +423,7 @@ class VoskSpeechRecognizer:
                     file_recognizer.SetWords(True)
 
                 text_segments: List[str] = []
-                all_confidences: List[float] = []
+                all_word_confs: List[Tuple[str, float]] = []
 
                 while True:
                     pcm_chunk = wf.readframes(4000)
@@ -275,7 +434,7 @@ class VoskSpeechRecognizer:
                         part_text = str(part_payload.get("text", "")).strip()
                         if part_text:
                             text_segments.append(part_text)
-                        all_confidences.extend(
+                        all_word_confs.extend(
                             self._extract_word_confidences(part_payload)
                         )
 
@@ -283,26 +442,53 @@ class VoskSpeechRecognizer:
                 final_text = str(final_payload.get("text", "")).strip()
                 if final_text:
                     text_segments.append(final_text)
-                all_confidences.extend(self._extract_word_confidences(final_payload))
+                all_word_confs.extend(self._extract_word_confidences(final_payload))
 
                 full_text = " ".join(text_segments).strip()
-                return self._build_recognition_result(
+                elapsed_s = time.perf_counter() - t0
+                latency_ms = round(elapsed_s * 1000.0, 3)
+                rtf = (
+                    round(elapsed_s / audio_duration_s, 4)
+                    if audio_duration_s > 0
+                    else None
+                )
+
+                result = self._build_recognition_result(
                     raw_text=full_text,
                     is_final=True,
-                    confidences=all_confidences,
+                    word_confidences=all_word_confs,
+                    latency_ms=latency_ms,
+                    rtf=rtf,
                 )
+                if full_text:
+                    self._metrics.record_utterance(
+                        is_low_confidence=(result.error_code == ErrorCode.LOW_CONFIDENCE),
+                        latency_ms=latency_ms,
+                        rtf=rtf,
+                        record_timing=True,
+                    )
+                return result
         except Exception as exc:
             return self._missing_model_result(
-                f"WAV dosyası çözümlenirken hata oluştu: {exc}"
+                f"WAV dosyası çözümlenirken hata oluştu: {exc}",
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
             )
 
     def normalize_turkish(self, text: str) -> NormalizedText:
-        """Türkçe İ/ı dönüşümü, küçük harf ve noktalama temizliği yapar."""
+        """Türkçe İ/ı dönüşümü, şapkalı harf, noktalama ve tekrar temizliği yapar."""
         return normalize_turkish_text(text)
 
+    def get_stats(self) -> RecognitionStats:
+        """Oturum boyunca toplanan performans ve güven istatistiklerini döndürür."""
+        return self._metrics.snapshot()
+
+    def reset_stats(self) -> None:
+        """Birikmiş performans ve güven istatistiklerini sıfırlar."""
+        self._metrics.reset()
+
     def reset(self) -> None:
-        """Tanıyıcı durumunu ve son kısmi metin tamponunu sıfırlar."""
-        self._last_partial_text = ""
+        """Tanıyıcı durumunu ve kısmi metin kararlılık tamponunu sıfırlar."""
+        self._partial_filter.reset()
         if self._loaded and self._recognizer is not None:
             if hasattr(self._recognizer, "Reset"):
                 self._recognizer.Reset()
