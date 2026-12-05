@@ -7,7 +7,8 @@ Konuşma tanıma tamamen çevrimdışı (internetsiz) çalışır.
 Model yolu sabit yazılmaz; yapılandırmadan okunur.
 """
 
-from recognition.fake_recognizer import FakeSpeechRecognizer, normalize_turkish_text
+from recognition.fake_recognizer import FakeSpeechRecognizer
+from recognition.normalization import normalize_turkish_text
 from recognition.vosk_recognizer import VoskSpeechRecognizer
 
 __all__ = [
