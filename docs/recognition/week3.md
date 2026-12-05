@@ -95,3 +95,6 @@ Weak-link Vosk: metni kaydet | avg= 0.665 | min_w= 0.35 | err= ErrorCode.LOW_CON
 
 Oturum Stats: RecognitionStats(processed_frames=808, utterances_count=19, low_confidence_count=2, avg_latency_ms=7.565, p95_latency_ms=25.79, avg_rtf=0.0756)
 ```
+
+### Canlı Mikrofon Doğrulama Ekran Görüntüsü
+![Hafta 3 Canlı Mikrofon Doğrulama Çıktısı](week3_live_evidence.png)
