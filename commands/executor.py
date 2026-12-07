@@ -9,7 +9,10 @@ kayıtlı Python fonksiyonlarını (callback) çağırır.
 
 from __future__ import annotations
 
-from typing import Callable, Dict
+import math
+import threading
+import time
+from typing import Callable, Dict, Set
 
 from contracts.models import (
     ALLOWED_COMMANDS,
@@ -23,8 +26,18 @@ from contracts.models import (
 class SafeCommandExecutor:
     """Yalnızca `CommandId` enum değerlerine bağlı güvenli Python fonksiyonlarını çalıştırır."""
 
-    def __init__(self) -> None:
+    def __init__(self, cooldown_seconds: float = 1.5) -> None:
+        if (
+            not isinstance(cooldown_seconds, (int, float))
+            or not math.isfinite(cooldown_seconds)
+            or cooldown_seconds < 0
+        ):
+            raise ValueError("Cooldown süresi sonlu ve negatif olmayan bir sayı olmalıdır.")
+        self._cooldown_seconds = cooldown_seconds
         self._actions: Dict[CommandId, Callable[[], str]] = {}
+        self._last_executed_at: Dict[CommandId, float] = {}
+        self._in_progress: Set[CommandId] = set()
+        self._lock = threading.Lock()
 
     def register_action(self, command_id: CommandId, callback: Callable[[], str]) -> None:
         if (
@@ -76,9 +89,38 @@ class SafeCommandExecutor:
                 message=f"'{command_id.value}' için tanımlı uygulama içi eylem bulunamadı.",
             )
 
-        feedback = callback()
+        now = time.monotonic()
+        with self._lock:
+            last_executed_at = self._last_executed_at.get(command_id)
+            if command_id in self._in_progress or (
+                last_executed_at is not None
+                and now - last_executed_at < self._cooldown_seconds
+            ):
+                return CommandResult(
+                    command_id=command_id,
+                    executed=False,
+                    cooldown_blocked=True,
+                    message=(
+                        "Aynı komut çok kısa sürede tekrarlandığı için "
+                        "güvenlik kilidi devreye girdi."
+                    ),
+                )
+            self._in_progress.add(command_id)
+
+        succeeded = False
+        try:
+            feedback = callback()
+            succeeded = True
+        finally:
+            with self._lock:
+                self._in_progress.discard(command_id)
+                if succeeded:
+                    self._last_executed_at[command_id] = time.monotonic()
+
         return CommandResult(
             command_id=command_id,
             executed=True,
             message=feedback,
+            undo_available=command_id
+            in {CommandId.DELETE_LAST_SENTENCE, CommandId.CLEAR_TEXT},
         )
