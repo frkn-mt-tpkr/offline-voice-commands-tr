@@ -9,10 +9,11 @@ Model yolu sabit yazılmaz; yapılandırmadan okunur.
 
 from recognition.fake_recognizer import FakeSpeechRecognizer
 from recognition.normalization import normalize_turkish_text
-from recognition.vosk_recognizer import VoskSpeechRecognizer
+from recognition.vosk_recognizer import VoskSpeechRecognizer, validate_model_dir
 
 __all__ = [
     "FakeSpeechRecognizer",
     "VoskSpeechRecognizer",
     "normalize_turkish_text",
+    "validate_model_dir",
 ]
