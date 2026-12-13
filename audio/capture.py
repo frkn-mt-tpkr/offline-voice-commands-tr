@@ -2,12 +2,14 @@
 K1 — Gerçek Mikrofon Yakalama Modülü (`audio/capture.py`)
 İzinli Sahip: Katılımcı 1 (K1)
 
-Hafta 1-3 Görev Özeti:
+Hafta 1-4 Görev Özeti:
 - `sounddevice` ile 16 kHz mono PCM ses çerçeveleri (`AudioFrame`) üretmek.
 - Çerçeveler arası durum koruyucu 1. derece IIR DC-Blocker yüksek geçiren filtre uygulamak.
-- Medyan/kırpılmış `calibrate_noise_floor()` + yalnızca SILENCE durumunda güncellenen EMA takibi.
+- Saf Python Radix-2 FFT + %50 OLA + Decision-Directed Wiener spektral gürültü bastırma.
+- Medyan/kırpılmış `calibrate_noise_floor()` + yalnızca SILENCE durumunda güncellenen EMA/PSD takibi.
 - Çift özellikli (RMS + ZCR) histerezisli VAD + Hangover durum makinesi ve 200 ms Pre-Roll tamponu.
-- `AudioFrame` v1.1.0 telemetri alanları, `get_health_metrics()` ve canlı `switch_device()`.
+- VAD-kapılı Soft-Knee AGC ve `tanh` tepe sınırlayıcı (noise pumping korumalı).
+- `AudioFrame` v1.1.0 telemetri alanları, `get_health_metrics()`, `get_dsp_stats()` ve canlı `switch_device()`.
 - Cihaz yok, izin reddi ve cihaz kopması durumlarında standart `ErrorCode` üretmek (sonsuz döngüsüz).
 - GİZLİLİK: Ham ses verisini asla diske (.wav / .pcm) yazmamak.
 """
@@ -25,7 +27,9 @@ from audio.dsp import (
     DCBlockerFilter,
     HealthMetricsTracker,
     VadState,
+    measure_pcm_metrics,
 )
+from audio.spectral import SpectralWienerDenoiser, VadGatedAGC
 from contracts.models import AudioConfig, AudioFrame, AudioHealthMetrics, ErrorCode
 
 try:
@@ -35,12 +39,16 @@ except Exception:  # pragma: no cover - PortAudio / sounddevice kurulu olmayan o
 
 
 class MicrophoneAudioSource:
-    """Gerçek mikrofon yakalama, gerçek zamanlı DSP/VAD ve telemetri sınıfı (`AudioSourceProtocol` uyumlu)."""
+    """Gerçek mikrofon yakalama, gerçek zamanlı DSP/Wiener/VAD/AGC ve telemetri sınıfı (`AudioSourceProtocol` uyumlu)."""
+
+    _EPS: float = 1e-6
 
     def __init__(
         self,
         config: Optional[AudioConfig] = None,
         silence_threshold: Optional[float] = None,
+        enable_spectral_denoise: bool = True,
+        enable_agc: bool = True,
     ) -> None:
         self._config: AudioConfig = config or AudioConfig()
         eff_silence = (
@@ -49,6 +57,9 @@ class MicrophoneAudioSource:
             else float(self._config.silence_threshold)
         )
         self._silence_threshold: float = eff_silence
+        self._enable_spectral_denoise: bool = bool(enable_spectral_denoise)
+        self._enable_agc: bool = bool(enable_agc)
+
         self._running: bool = False
         self._switching: bool = False
         self._sequence_id: int = 0
@@ -63,16 +74,30 @@ class MicrophoneAudioSource:
             r=0.995,
             clip_threshold=self._config.clip_threshold,
         )
+        self._denoiser: SpectralWienerDenoiser = SpectralWienerDenoiser(
+            fft_size=256,
+            hop_size=128,
+            frame_samples=self._config.frames_per_buffer,
+        )
         self._vad: AdaptiveVadProcessor = AdaptiveVadProcessor(
             silence_threshold=self._silence_threshold,
             hangover_frames=self._config.vad_hangover_frames,
             ema_alpha=0.95,
             pre_roll_frames=pre_roll_frames,
         )
+        self._agc: VadGatedAGC = VadGatedAGC(
+            target_rms=0.12,
+            min_gain=0.5,
+            max_gain=4.0,
+        )
         self._health: HealthMetricsTracker = HealthMetricsTracker()
 
         self._calibration_samples: Optional[List[float]] = None
         self._calibration_target: int = 0
+
+        self._dsp_frame_count: int = 0
+        self._dsp_total_time_ms: float = 0.0
+        self._dsp_max_time_ms: float = 0.0
 
     @property
     def is_running(self) -> bool:
@@ -107,6 +132,14 @@ class MicrophoneAudioSource:
         with self._condition:
             return self._vad.noise_floor_rms
 
+    @property
+    def spectral_denoise_enabled(self) -> bool:
+        return self._enable_spectral_denoise
+
+    @property
+    def agc_enabled(self) -> bool:
+        return self._enable_agc
+
     def list_devices(self) -> List[Dict[str, object]]:
         """Kullanılabilir ses giriş (mikrofon) cihazlarını listeler."""
         if sd is None:
@@ -137,6 +170,11 @@ class MicrophoneAudioSource:
                 )
         return input_devices
 
+    def _reset_dsp_stats_locked(self) -> None:
+        self._dsp_frame_count = 0
+        self._dsp_total_time_ms = 0.0
+        self._dsp_max_time_ms = 0.0
+
     def start(self, config: Optional[AudioConfig] = None) -> None:
         """16 kHz mono PCM RawInputStream başlatır (idempotent ve kopma sonrası temiz başlangıç)."""
         with self._switch_lock:
@@ -160,6 +198,19 @@ class MicrophoneAudioSource:
                     r=0.995,
                     clip_threshold=self._config.clip_threshold,
                 )
+                if self._denoiser.fft_size != 256 or (
+                    self._config.frames_per_buffer != self._denoiser._frame_samples
+                ):
+                    self._denoiser = SpectralWienerDenoiser(
+                        fft_size=256,
+                        hop_size=128,
+                        frame_samples=self._config.frames_per_buffer,
+                    )
+                else:
+                    self._denoiser.reset(
+                        preserve_noise_psd=same_device and self._vad.calibrated
+                    )
+                self._agc.reset()
                 self._vad.configure(
                     silence_threshold=self._silence_threshold,
                     hangover_frames=self._config.vad_hangover_frames,
@@ -167,6 +218,7 @@ class MicrophoneAudioSource:
                 )
                 self._vad.reset(preserve_calibration=same_device and self._vad.calibrated)
                 self._health.reset(preserve_noise_floor=same_device and self._vad.calibrated)
+                self._reset_dsp_stats_locked()
                 if self._vad.calibrated:
                     self._health.last_noise_floor_rms = self._vad.noise_floor_rms
 
@@ -225,8 +277,11 @@ class MicrophoneAudioSource:
                 self._config = new_config
                 with self._condition:
                     self._dc_blocker.reset()
+                    self._denoiser.reset(preserve_noise_psd=False)
+                    self._agc.reset()
                     self._vad.reset(preserve_calibration=False)
                     self._health.reset(preserve_noise_floor=False)
+                    self._reset_dsp_stats_locked()
                 return
 
             with self._condition:
@@ -246,8 +301,11 @@ class MicrophoneAudioSource:
                         r=0.995,
                         clip_threshold=new_config.clip_threshold,
                     )
+                    self._denoiser.reset(preserve_noise_psd=False)
+                    self._agc.reset()
                     self._vad.reset(preserve_calibration=False)
                     self._health.reset(preserve_noise_floor=False)
+                    self._reset_dsp_stats_locked()
 
                 new_stream = self._open_input_stream(new_config)
                 self._stream = new_stream
@@ -266,7 +324,8 @@ class MicrophoneAudioSource:
     def calibrate_noise_floor(self, duration_ms: int = 800) -> float:
         """
         Belirtilen süre boyunca (varsayılan 800 ms) ortam sesini örnekleyerek
-        medyan/üst-%25 kırpılmış başlangıç gürültü tabanını (`noise_floor_rms`) hesaplar.
+        medyan/üst-%25 kırpılmış başlangıç gürültü tabanını (`noise_floor_rms`) ve
+        frekans alanı gürültü PSD profilini kalibre eder.
         """
         target_frames = max(
             3, math.ceil(max(100, int(duration_ms)) / max(1, self._config.frame_duration_ms))
@@ -320,6 +379,36 @@ class MicrophoneAudioSource:
         """Canlı akustik ve kuyruk sağlığı telemetrisini (`AudioHealthMetrics`) döndürür."""
         with self._condition:
             return self._health.snapshot(calibrated=self._vad.calibrated)
+
+    def get_dsp_stats(self) -> Dict[str, object]:
+        """Ortalama çerçeve işleme süresi (ms), spektral bastırma (dB) ve aktif AGC kazancını döndürür."""
+        with self._condition:
+            avg_ms = (
+                round(self._dsp_total_time_ms / self._dsp_frame_count, 4)
+                if self._dsp_frame_count > 0
+                else 0.0
+            )
+            return {
+                "processed_frames": self._dsp_frame_count,
+                "avg_frame_time_ms": avg_ms,
+                "max_frame_time_ms": round(self._dsp_max_time_ms, 4),
+                "avg_suppression_db": (
+                    self._denoiser.avg_suppression_db if self._enable_spectral_denoise else 0.0
+                ),
+                "last_suppression_db": (
+                    self._denoiser.last_suppression_db if self._enable_spectral_denoise else 0.0
+                ),
+                "current_agc_gain": (
+                    self._agc.current_gain if self._enable_agc else 1.0
+                ),
+                "spectral_denoise_enabled": self._enable_spectral_denoise,
+                "agc_enabled": self._enable_agc,
+                "fft_size": self._denoiser.fft_size,
+                "hop_size": self._denoiser.hop_size,
+                "ola_latency_samples": (
+                    self._denoiser.latency_samples if self._enable_spectral_denoise else 0
+                ),
+            }
 
     def simulate_device_lost(self) -> None:
         """Dinleme sırasında mikrofon kopması (`device_lost`) durumunu kontrollü test etmek için tetikler."""
@@ -464,45 +553,100 @@ class MicrophoneAudioSource:
 
     def _process_pcm_bytes(self, pcm_bytes: bytes) -> None:
         """
-        Ham 16-bit PCM baytlarını DC-Blocker + çift özellikli VAD + Pre-Roll hattından
-        geçirerek `AudioFrame` v1.1.0 üretir ve yalnızca bellekteki kuyruğa yönlendirir.
+        İşlem hattı:
+        Ham PCM -> DC-Blocker -> Spektral Wiener Bastırma -> VAD + Pre-Roll
+                -> VAD-Kapılı AGC & Limiter -> AudioFrame v1.1.0
         """
-        metrics = self._dc_blocker.process(
+        t_start = time.perf_counter()
+
+        # 1) DC-Blocker IIR yüksek geçiren filtre
+        dc_metrics = self._dc_blocker.process(
             pcm_bytes,
             clip_threshold=self._config.clip_threshold,
         )
+        stage_pcm = dc_metrics.filtered_pcm
+        stage_metrics = dc_metrics
 
         with self._condition:
             if not self._running or self._last_error == ErrorCode.DEVICE_LOST:
                 return
 
+            is_calibrating = self._calibration_samples is not None
+            prev_speech_active = self._vad.state != VadState.SILENCE
+
+            # 2) Frekans alanında Wiener spektral gürültü bastırma (OLA)
+            if self._enable_spectral_denoise:
+                stage_pcm = self._denoiser.process(
+                    stage_pcm,
+                    is_speech=prev_speech_active,
+                    force_noise_update=is_calibrating,
+                )
+                stage_metrics = measure_pcm_metrics(
+                    stage_pcm,
+                    clip_threshold=self._config.clip_threshold,
+                )
+
             if self._calibration_samples is not None:
-                self._calibration_samples.append(metrics.rms_level)
+                self._calibration_samples.append(stage_metrics.rms_level)
                 if len(self._calibration_samples) >= self._calibration_target:
                     self._condition.notify_all()
 
-            decision = self._vad.step(metrics.rms_level, metrics.zcr)
+            # 3) Çift özellikli (RMS + ZCR) histerezisli VAD + Hangover
+            decision = self._vad.step(stage_metrics.rms_level, stage_metrics.zcr)
+
+            # 4) VAD-Kapılı Soft-Knee AGC + tanh Peak Limiter
+            if self._enable_agc:
+                final_pcm = self._agc.process(
+                    stage_pcm,
+                    rms_level=stage_metrics.rms_level,
+                    voice_active=decision.voice_active,
+                )
+                final_metrics = measure_pcm_metrics(
+                    final_pcm,
+                    clip_threshold=self._config.clip_threshold,
+                )
+                eff_clipped = dc_metrics.is_clipped or final_metrics.is_clipped
+                eff_snr_db = round(
+                    20.0
+                    * math.log10(
+                        max(final_metrics.rms_level, self._EPS)
+                        / max(decision.noise_floor_rms, self._EPS)
+                    ),
+                    2,
+                )
+            else:
+                final_pcm = stage_pcm
+                final_metrics = stage_metrics
+                eff_clipped = dc_metrics.is_clipped or final_metrics.is_clipped
+                eff_snr_db = decision.snr_db
+
+            elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+            self._dsp_frame_count += 1
+            self._dsp_total_time_ms += elapsed_ms
+            if elapsed_ms > self._dsp_max_time_ms:
+                self._dsp_max_time_ms = elapsed_ms
+
             self._health.record_frame(
-                rms_level=metrics.rms_level,
-                is_clipped=metrics.is_clipped,
+                rms_level=final_metrics.rms_level,
+                is_clipped=eff_clipped,
                 is_silence=decision.is_silence,
-                snr_db=decision.snr_db,
+                snr_db=eff_snr_db,
                 noise_floor_rms=decision.noise_floor_rms,
                 zcr=decision.zcr,
             )
 
             self._sequence_id += 1
             frame = AudioFrame(
-                pcm_bytes=metrics.filtered_pcm,
+                pcm_bytes=final_pcm,
                 sample_rate=self._config.sample_rate,
                 channels=self._config.channels,
                 sequence_id=self._sequence_id,
-                rms_level=metrics.rms_level,
+                rms_level=final_metrics.rms_level,
                 is_silence=decision.is_silence,
-                peak_level=metrics.peak_level,
-                is_clipped=metrics.is_clipped,
+                peak_level=final_metrics.peak_level,
+                is_clipped=eff_clipped,
                 noise_floor_rms=decision.noise_floor_rms,
-                snr_db=decision.snr_db,
+                snr_db=eff_snr_db,
                 voice_active=decision.voice_active,
             )
 
@@ -530,7 +674,7 @@ class MicrophoneAudioSource:
         time_info: Any,
         status: Any,
     ) -> None:
-        """PortAudio arka plan iş parçacığından gelen ham PCM verisini DSP/VAD hattına iletir."""
+        """PortAudio arka plan iş parçacığından gelen ham PCM verisini DSP/Wiener/VAD/AGC hattına iletir."""
         del frames, time_info
         if not self._running or self._switching:
             return

@@ -1,9 +1,9 @@
 """
 K1 — Sahte Mikrofon Sağlayıcısı (`audio/fake_source.py`)
 Gerçek mikrofon donanımı olmadan `AudioFrame` v1.1.0 akışını, sınırlı kuyruk
-davranışını, telemetri metriklerini, canlı cihaz değişimini ve cihaz hatalarını
-(`device_not_found`, `mic_permission_denied`, `device_lost`) test etmek için
-kullanılan sahte sağlayıcı.
+davranışını, telemetri metriklerini, DSP/Wiener/AGC istatistiklerini, canlı cihaz
+değişimini ve cihaz hatalarını (`device_not_found`, `mic_permission_denied`,
+`device_lost`) test etmek için kullanılan sahte sağlayıcı.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from contracts.models import AudioConfig, AudioFrame, AudioHealthMetrics, ErrorC
 
 
 class FakeAudioSource:
-    """AudioSourceProtocol ve Hafta 3 telemetri/cihaz arayüzünü uygulayan sahte mikrofon kaynağı."""
+    """AudioSourceProtocol ve Hafta 3-4 telemetri/DSP arayüzünü uygulayan sahte mikrofon kaynağı."""
 
     _EPS: float = 1e-6
 
@@ -26,9 +26,13 @@ class FakeAudioSource:
         config: Optional[AudioConfig] = None,
         simulated_error: Optional[ErrorCode] = None,
         simulate_error: Optional[ErrorCode] = None,
+        enable_spectral_denoise: bool = True,
+        enable_agc: bool = True,
     ) -> None:
         self._config = config or AudioConfig()
         self._simulated_error = simulated_error if simulated_error is not None else simulate_error
+        self._enable_spectral_denoise: bool = bool(enable_spectral_denoise)
+        self._enable_agc: bool = bool(enable_agc)
         self._last_error: Optional[ErrorCode] = None
         self._running = False
         self._sequence_id = 0
@@ -50,6 +54,14 @@ class FakeAudioSource:
     def queue_size(self) -> int:
         """Kuyrukta bekleyen çerçeve sayısını döndürür."""
         return len(self._queue)
+
+    @property
+    def spectral_denoise_enabled(self) -> bool:
+        return self._enable_spectral_denoise
+
+    @property
+    def agc_enabled(self) -> bool:
+        return self._enable_agc
 
     def set_simulated_error(self, error: Optional[ErrorCode]) -> None:
         """Çalışma zamanında hata simülasyonunu günceller veya temizler."""
@@ -89,6 +101,22 @@ class FakeAudioSource:
     def get_health_metrics(self) -> AudioHealthMetrics:
         """Sahte mikrofon kaynağının canlı akustik ve kuyruk sağlığı telemetrisini döndürür."""
         return self._health.snapshot(calibrated=self._calibrated)
+
+    def get_dsp_stats(self) -> Dict[str, object]:
+        """Sahte mikrofon kaynağının DSP/Wiener/AGC özet istatistiklerini döndürür."""
+        return {
+            "processed_frames": self._health.total_frames,
+            "avg_frame_time_ms": 0.0,
+            "max_frame_time_ms": 0.0,
+            "avg_suppression_db": 0.0,
+            "last_suppression_db": 0.0,
+            "current_agc_gain": 1.0,
+            "spectral_denoise_enabled": self._enable_spectral_denoise,
+            "agc_enabled": self._enable_agc,
+            "fft_size": 256,
+            "hop_size": 128,
+            "ola_latency_samples": 192 if self._enable_spectral_denoise else 0,
+        }
 
     def switch_device(self, device_id: Optional[int | str]) -> None:
         """Sahte mikrofon kaynağında canlı cihaz değişimini doğrular ve uygular."""

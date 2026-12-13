@@ -182,6 +182,61 @@ class DCBlockerFilter:
         )
 
 
+def measure_pcm_metrics(
+    pcm_bytes: bytes,
+    clip_threshold: float = 0.98,
+) -> FrameMetrics:
+    """
+    Halihazırda filtrelenmiş 16-bit little-endian mono PCM tamponu üzerinde
+    yeniden filtre uygulamadan RMS, Peak, ZCR ve Clipping metriklerini hesaplar.
+    """
+    sample_count = len(pcm_bytes) // 2
+    if sample_count <= 0:
+        return FrameMetrics(
+            filtered_pcm=b"",
+            rms_level=0.0,
+            peak_level=0.0,
+            zcr=0.0,
+            is_clipped=False,
+        )
+
+    raw_view = pcm_bytes[: sample_count * 2]
+    samples = array("h")
+    samples.frombytes(raw_view)
+    if sys.byteorder != "little":
+        samples.byteswap()
+
+    s0 = samples[0]
+    sum_sq = s0 * s0
+    max_abs = -s0 if s0 < 0 else s0
+    prev_non_neg = s0 >= 0
+    zcr_count = 0
+
+    for idx in range(1, sample_count):
+        val = samples[idx]
+        sum_sq += val * val
+        abs_v = -val if val < 0 else val
+        if abs_v > max_abs:
+            max_abs = abs_v
+        non_neg = val >= 0
+        if non_neg != prev_non_neg:
+            zcr_count += 1
+            prev_non_neg = non_neg
+
+    rms = min(1.0, max(0.0, math.sqrt(sum_sq / sample_count) / 32768.0))
+    peak = min(1.0, max(0.0, max_abs / 32768.0))
+    zcr = (zcr_count / (sample_count - 1)) if sample_count > 1 else 0.0
+    is_clipped = peak >= float(clip_threshold)
+
+    return FrameMetrics(
+        filtered_pcm=raw_view,
+        rms_level=round(rms, 6),
+        peak_level=round(peak, 4),
+        zcr=round(zcr, 4),
+        is_clipped=is_clipped,
+    )
+
+
 class AdaptiveVadProcessor:
     """
     Çift özellikli (RMS Enerji + ZCR) histerezisli VAD + Hangover durum makinesi,

@@ -14,8 +14,14 @@ from audio.dsp import (
     HealthMetricsTracker,
     VadDecision,
     VadState,
+    measure_pcm_metrics,
 )
 from audio.fake_source import FakeAudioSource
+from audio.spectral import (
+    Radix2FFT,
+    SpectralWienerDenoiser,
+    VadGatedAGC,
+)
 
 __all__ = [
     "AdaptiveVadProcessor",
@@ -24,6 +30,10 @@ __all__ = [
     "FrameMetrics",
     "HealthMetricsTracker",
     "MicrophoneAudioSource",
+    "Radix2FFT",
+    "SpectralWienerDenoiser",
     "VadDecision",
+    "VadGatedAGC",
     "VadState",
+    "measure_pcm_metrics",
 ]
