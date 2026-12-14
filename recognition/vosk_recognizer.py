@@ -2,9 +2,10 @@
 K2 — Çevrimdışı Vosk Konuşma Tanıma Sağlayıcısı (`recognition/vosk_recognizer.py`)
 İzinli Sahip: Katılımcı 2 (K2)
 
-Hafta 1-3 Görev Özeti:
+Hafta 1-4 Görev Özeti:
 - Vosk Türkçe modelini yapılandırma üzerinden yüklemek (sabit model yolu kullanılmaz).
-- Model klasörü yoksa çökmeden `ErrorCode.MODEL_MISSING` döndürmek.
+- Model klasörünün bütünlüğünü (`validate_model_dir`) doğrulamak; eksik/bozuk model dizininde
+  çökmeden açıklayıcı Türkçe mesajla `ErrorCode.MODEL_MISSING` döndürmek.
 - 3 fixture WAV dosyasını ve canlı `AudioFrame` akışını kısmi/nihai metne çevirmek.
 - Kelime bazlı en zayıf halka güven denetimi (`word_confidences`, `min_word_confidence`).
 - Kısmi metin titreme (flicker/stability) filtresi.
@@ -46,6 +47,116 @@ except Exception:  # pragma: no cover
     _VOSK_AVAILABLE = False
 
 _DEFAULT_RELATIVE_MODEL_DIR = os.path.join("models", "vosk-model-small-tr-0.3")
+_REQUIRED_STANDARD_SUBDIRS: Tuple[str, ...] = ("am", "conf", "graph")
+
+
+def _is_valid_standard_model_dir(target: str) -> bool:
+    """Standart Vosk model dizini yapısını (`am/`, `conf/`, `graph/`) kontrol eder."""
+    return all(
+        os.path.isdir(os.path.join(target, subdir))
+        for subdir in _REQUIRED_STANDARD_SUBDIRS
+    )
+
+
+def _is_valid_compact_model_dir(target: str) -> bool:
+    """Kompakt Vosk 0.3 (`vosk-model-small-tr-0.3`) düz model dosyalarını kontrol eder."""
+    has_am = os.path.isfile(os.path.join(target, "final.mdl"))
+    has_conf = os.path.isfile(os.path.join(target, "mfcc.conf"))
+    has_graph = os.path.isfile(os.path.join(target, "HCLr.fst")) or os.path.isfile(
+        os.path.join(target, "HCLG.fst")
+    )
+    return has_am and has_conf and has_graph
+
+
+def validate_model_dir(model_path: Optional[str]) -> Tuple[bool, Optional[str]]:
+    """
+    Vosk Türkçe dil modeli dizininin varlığını ve bütünlüğünü denetler.
+
+    - Standart Vosk yerleşimi (`am/`, `conf/`, `graph/` alt klasörleri) veya
+      kompakt `vosk-model-small-tr-0.3` yerleşimi (`final.mdl`, `mfcc.conf`,
+      `HCLr.fst`/`HCLG.fst`) doğrulanır.
+    - İç içe çift klasör çıkarımı veya eksik alt klasörler tespit edilerek
+      kullanıcıya açıklayıcı Türkçe hata mesajı döndürülür.
+    """
+    target = (model_path or "").strip()
+    if not target:
+        return (
+            False,
+            "Vosk Türkçe dil modeli yolu belirtilmedi. Lütfen config.local.json "
+            "veya VOSK_MODEL_PATH ayarını kontrol edin.",
+        )
+
+    if not os.path.exists(target):
+        return (
+            False,
+            f"Vosk Türkçe dil modeli klasörü bulunamadı: '{target}'. "
+            "Lütfen README adımlarını izleyerek modeli indirin ve çıkarın.",
+        )
+
+    if not os.path.isdir(target):
+        return (
+            False,
+            f"Belirtilen model yolu bir klasör değil: '{target}'. "
+            "Model arşivini (.zip) models/ klasörüne çıkarın.",
+        )
+
+    if _is_valid_standard_model_dir(target) or _is_valid_compact_model_dir(target):
+        return True, None
+
+    # İç içe çift klasör hatasını yakala (örn. models/vosk-model-small-tr-0.3/vosk-model-small-tr-0.3)
+    try:
+        entries = sorted(os.listdir(target))
+    except OSError as exc:
+        return (
+            False,
+            f"Vosk model klasörü okunamadı ('{target}'): {exc}",
+        )
+
+    for entry in entries:
+        sub_path = os.path.join(target, entry)
+        if os.path.isdir(sub_path) and (
+            _is_valid_standard_model_dir(sub_path)
+            or _is_valid_compact_model_dir(sub_path)
+        ):
+            return (
+                False,
+                f"Bozuk model dizini yapısı: '{target}' içinde iç içe çift klasör "
+                f"('{entry}/') tespit edildi. Model dosyalarını doğrudan '{target}' "
+                f"altına çıkarın veya model_path ayarını '{sub_path}' olarak güncelleyin.",
+            )
+
+    missing_dirs = [
+        f"{subdir}/"
+        for subdir in _REQUIRED_STANDARD_SUBDIRS
+        if not os.path.isdir(os.path.join(target, subdir))
+    ]
+    missing_compact_files: List[str] = []
+    if not os.path.isfile(os.path.join(target, "final.mdl")):
+        missing_compact_files.append("final.mdl")
+    if not os.path.isfile(os.path.join(target, "mfcc.conf")):
+        missing_compact_files.append("mfcc.conf")
+    if not (
+        os.path.isfile(os.path.join(target, "HCLr.fst"))
+        or os.path.isfile(os.path.join(target, "HCLG.fst"))
+    ):
+        missing_compact_files.append("HCLr.fst")
+
+    has_some_compact = len(missing_compact_files) < 3
+    if has_some_compact:
+        return (
+            False,
+            f"Eksik veya bozuk Vosk model dizini ('{target}'): gerekli alt klasörler "
+            f"({', '.join(missing_dirs)}) ve kompakt model dosyaları "
+            f"({', '.join(missing_compact_files)}) eksik. Model arşivini eksiksiz çıkarın.",
+        )
+
+    return (
+        False,
+        f"Eksik veya bozuk Vosk model dizini ('{target}'): gerekli alt klasörler "
+        f"eksik ({', '.join(missing_dirs)}). Geçerli bir Vosk modelinde am/, conf/, "
+        "graph/ alt klasörleri (veya vosk-model-small-tr-0.3 için final.mdl, "
+        "mfcc.conf, HCLr.fst dosyaları) bulunmalıdır.",
+    )
 
 
 class VoskSpeechRecognizer:
@@ -74,6 +185,8 @@ class VoskSpeechRecognizer:
         self._model: Any = None
         self._recognizer: Any = None
         self._loaded: bool = False
+        self._last_error_message: Optional[str] = None
+        self._has_pending_speech: bool = False
         self._partial_filter = PartialStabilityFilter(
             stability_frames=partial_stability_frames,
             min_partial_length=min_partial_length,
@@ -90,24 +203,39 @@ class VoskSpeechRecognizer:
         """En zayıf kelime için aktif alt güven eşiğini döndürür."""
         return self._min_word_threshold
 
+    @property
+    def last_error_message(self) -> Optional[str]:
+        """Son model doğrulama veya yükleme hata mesajını döndürür."""
+        return self._last_error_message
+
+    @staticmethod
+    def validate_model_dir(model_path: Optional[str]) -> Tuple[bool, Optional[str]]:
+        """Model dizininin bütünlüğünü doğrular."""
+        return validate_model_dir(model_path)
+
     def load_model(self, model_path: Optional[str] = None) -> bool:
         """Vosk Türkçe modelini verilen veya yapılandırılan yoldan yükler ve doğrular."""
         if model_path is not None:
             self._model_path = model_path
 
         target_path = (self._model_path or "").strip()
-        if not target_path or not _VOSK_AVAILABLE:
+        if not _VOSK_AVAILABLE:
             self._loaded = False
             self._model = None
             self._recognizer = None
             self._partial_filter.reset()
+            self._last_error_message = (
+                "Vosk kütüphanesi kurulu değil. Lütfen 'pip install -r requirements.txt' çalıştırın."
+            )
             return False
 
-        if not os.path.isdir(target_path):
+        is_valid, validation_error = validate_model_dir(target_path)
+        if not is_valid:
             self._loaded = False
             self._model = None
             self._recognizer = None
             self._partial_filter.reset()
+            self._last_error_message = validation_error
             return False
 
         try:
@@ -118,22 +246,26 @@ class VoskSpeechRecognizer:
             if hasattr(self._recognizer, "SetWords"):
                 self._recognizer.SetWords(True)
             self._loaded = True
+            self._last_error_message = None
+            self._has_pending_speech = False
             self._partial_filter.reset()
             return True
-        except Exception:
+        except Exception as exc:
             self._loaded = False
             self._model = None
             self._recognizer = None
+            self._has_pending_speech = False
             self._partial_filter.reset()
+            self._last_error_message = (
+                f"Vosk Türkçe dil modeli yüklenemedi ('{target_path}'): {exc}"
+            )
             return False
 
     def _ensure_model_loaded(self) -> bool:
         """Model yüklü değilse mevcut model yolu ile yüklemeyi dener."""
         if self._loaded and self._model is not None and self._recognizer is not None:
             return True
-        if self._model_path:
-            return self.load_model(self._model_path)
-        return False
+        return self.load_model(self._model_path)
 
     def _missing_model_result(
         self,
@@ -143,6 +275,7 @@ class VoskSpeechRecognizer:
     ) -> RecognitionResult:
         msg = (
             detail
+            or self._last_error_message
             or "Vosk Türkçe dil modeli bulunamadı. Lütfen README adımlarını izleyin."
         )
         return RecognitionResult(
@@ -275,8 +408,30 @@ class VoskSpeechRecognizer:
             return None
 
         try:
+            if not frame.is_silence:
+                self._has_pending_speech = True
+
             is_endpoint = bool(self._recognizer.AcceptWaveform(frame.pcm_bytes))
-            if not is_endpoint and len(frame.pcm_bytes) < (self._sample_rate // 10) * 2:
+            forced_final_payload: Optional[Dict[str, Any]] = None
+
+            if not is_endpoint and frame.is_silence and self._has_pending_speech:
+                # K1 VAD konuşma bitiş sınır çerçevesi (offset_triggered) geldiğinde
+                # Kaldi'nin cümleyi beklemeden nihai sonuca kapatmasını sağla
+                silence_pad = b"\x00" * 24000
+                if frame.sample_rate > 0 and frame.channels > 0:
+                    audio_duration_s += len(silence_pad) / float(
+                        frame.sample_rate * frame.channels * 2
+                    )
+                if self._recognizer.AcceptWaveform(silence_pad):
+                    is_endpoint = True
+                else:
+                    forced_final_payload = json.loads(
+                        self._recognizer.FinalResult() or "{}"
+                    )
+                    if hasattr(self._recognizer, "Reset"):
+                        self._recognizer.Reset()
+                    is_endpoint = True
+            elif not is_endpoint and len(frame.pcm_bytes) < (self._sample_rate // 10) * 2:
                 # Kısa son çerçeve (ör. WAV akışı sonu) sonrasında Kaldi endpoint algılaması için
                 # sessizlik tamponu besle
                 silence_pad = b"\x00" * 16000
@@ -288,8 +443,13 @@ class VoskSpeechRecognizer:
                     is_endpoint = True
 
             if is_endpoint:
+                self._has_pending_speech = False
                 self._partial_filter.reset()
-                payload = json.loads(self._recognizer.Result() or "{}")
+                payload = (
+                    forced_final_payload
+                    if forced_final_payload is not None
+                    else json.loads(self._recognizer.Result() or "{}")
+                )
                 text = str(payload.get("text", "")).strip()
                 elapsed_s = time.perf_counter() - t0
                 latency_ms = round(elapsed_s * 1000.0, 3)
@@ -488,6 +648,7 @@ class VoskSpeechRecognizer:
 
     def reset(self) -> None:
         """Tanıyıcı durumunu ve kısmi metin kararlılık tamponunu sıfırlar."""
+        self._has_pending_speech = False
         self._partial_filter.reset()
         if self._loaded and self._recognizer is not None:
             if hasattr(self._recognizer, "Reset"):

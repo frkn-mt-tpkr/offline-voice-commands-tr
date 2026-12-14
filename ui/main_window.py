@@ -112,6 +112,7 @@ class MainWindow:
 
         header_frame = ttk.LabelFrame(container, text="Mikrofon ve Çalışma Modu", padding=10)
         header_frame.pack(fill=tk.X, pady=(0, 10))
+        header_frame.columnconfigure(1, weight=1)
 
         ttk.Label(header_frame, text="Mikrofon:").grid(
             row=0, column=0, sticky=tk.W, padx=(0, 6)
@@ -124,7 +125,7 @@ class MainWindow:
             width=42,
         )
         self.device_combo.current(0)
-        self.device_combo.grid(row=0, column=1, sticky=tk.W, padx=(0, 12))
+        self.device_combo.grid(row=0, column=1, sticky=tk.EW, padx=(0, 12))
 
         self.start_btn = ttk.Button(
             header_frame,
@@ -142,6 +143,12 @@ class MainWindow:
         )
         self.stop_btn.grid(row=0, column=3, padx=4)
 
+        ttk.Button(
+            header_frame,
+            text="Yardım / Gizlilik",
+            command=self._show_help_privacy,
+        ).grid(row=0, column=4, padx=(8, 0))
+
         self.mode_check = ttk.Checkbutton(
             header_frame,
             text="Komut Modu",
@@ -156,7 +163,7 @@ class MainWindow:
             font=("Segoe UI", 10, "bold"),
             foreground="#9b2c2c" if not self._microphone_available else "#315b76",
         )
-        self.status_label.grid(row=1, column=2, columnspan=2, sticky=tk.E, pady=(8, 0))
+        self.status_label.grid(row=1, column=2, columnspan=3, sticky=tk.E, pady=(8, 0))
         self.mode_status_label = ttk.Label(
             header_frame,
             textvariable=self._mode_status_var,
@@ -164,7 +171,7 @@ class MainWindow:
             foreground="#315b76",
         )
         self.mode_status_label.grid(
-            row=2, column=0, columnspan=4, sticky=tk.W, pady=(4, 0)
+            row=2, column=0, columnspan=5, sticky=tk.W, pady=(4, 0)
         )
         self.notice_label = ttk.Label(
             header_frame,
@@ -172,11 +179,11 @@ class MainWindow:
             font=("Segoe UI", 9, "bold"),
         )
         self.notice_label.grid(
-            row=3, column=0, columnspan=4, sticky=tk.W, pady=(4, 0)
+            row=3, column=0, columnspan=5, sticky=tk.W, pady=(4, 0)
         )
 
         audio_frame = ttk.Frame(header_frame)
-        audio_frame.grid(row=4, column=0, columnspan=4, sticky=tk.EW, pady=(8, 0))
+        audio_frame.grid(row=4, column=0, columnspan=5, sticky=tk.EW, pady=(8, 0))
         ttk.Label(audio_frame, textvariable=self._audio_level_label_var).pack(
             side=tk.LEFT, padx=(0, 8)
         )
@@ -325,6 +332,67 @@ class MainWindow:
         self.log_list.pack(fill=tk.BOTH, expand=True)
         self.append_log("Uygulama hazır. Ham ses diske yazılmaz; çevrimdışı mod aktif.")
         self.root.bind_all("<Escape>", self._handle_escape)
+
+    def _show_help_privacy(self) -> None:
+        window = tk.Toplevel(self.root)
+        window.title("Yardım / Gizlilik")
+        window.transient(self.root)
+        window.resizable(False, False)
+
+        content = ttk.Frame(window, padding=16)
+        content.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(
+            content,
+            text="İzinli sesli komutlar",
+            font=("Segoe UI", 10, "bold"),
+        ).grid(row=0, column=0, sticky=tk.W, pady=(0, 6))
+
+        for row, spec in enumerate(ALLOWED_COMMANDS.values(), start=1):
+            confirmation = " (onay gerekir)" if spec.requires_confirmation else ""
+            ttk.Label(
+                content,
+                text=f"{spec.phrase}{confirmation} — {spec.description}",
+                wraplength=560,
+                justify=tk.LEFT,
+            ).grid(row=row, column=0, sticky=tk.W, pady=2)
+
+        shortcuts_row = len(ALLOWED_COMMANDS) + 1
+        ttk.Label(
+            content,
+            text="Kısayollar",
+            font=("Segoe UI", 10, "bold"),
+        ).grid(row=shortcuts_row, column=0, sticky=tk.W, pady=(12, 4))
+        ttk.Label(
+            content,
+            text=(
+                "Enter: Test ifadesini dener.  Esc: Dinlemeyi durdurur.  "
+                "A+ / A-: Metin yazı boyutunu büyütür veya küçültür."
+            ),
+            wraplength=560,
+            justify=tk.LEFT,
+        ).grid(row=shortcuts_row + 1, column=0, sticky=tk.W)
+
+        privacy_row = shortcuts_row + 2
+        ttk.Label(
+            content,
+            text="Gizlilik",
+            font=("Segoe UI", 10, "bold"),
+        ).grid(row=privacy_row, column=0, sticky=tk.W, pady=(12, 4))
+        ttk.Label(
+            content,
+            text=(
+                "Uygulama tamamen çevrimdışı çalışır. Mikrofondan alınan ham ses "
+                "diske kaydedilmez ve işletim sistemine komut gönderilmez. "
+                "Metin yalnızca siz kaydetme veya günlük dışa aktarma işlemini "
+                "seçerseniz dosyaya yazılır."
+            ),
+            wraplength=560,
+            justify=tk.LEFT,
+        ).grid(row=privacy_row + 1, column=0, sticky=tk.W)
+
+        ttk.Button(
+            content, text="Kapat", command=window.destroy
+        ).grid(row=privacy_row + 2, column=0, sticky=tk.E, pady=(14, 0))
 
     def _handle_start(self) -> None:
         if not self._microphone_available:
