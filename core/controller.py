@@ -267,7 +267,34 @@ class AppController:
                     )
                 )
         finally:
+            if hasattr(self.recognizer, "flush"):
+                try:
+                    flushed = self.recognizer.flush()
+                    if flushed is not None and flushed.text:
+                        self._emit_ui_event(
+                            AppEvent(
+                                event_type="recognition_final",
+                                source="recognition",
+                                payload=flushed,
+                                error_code=flushed.error_code,
+                            )
+                        )
+                except Exception:
+                    pass
             self.recognizer.reset()
+            self._emit_ui_event(
+                AppEvent(
+                    event_type="audio_frame_telemetry",
+                    source="audio",
+                    payload={
+                        "rms_level": 0.0,
+                        "peak_level": 0.0,
+                        "is_clipped": False,
+                        "is_silence": True,
+                        "snr_db": None,
+                    },
+                )
+            )
 
     def stop_listening(self) -> None:
         self._stop_event.set()
