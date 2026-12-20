@@ -176,6 +176,7 @@ class FakeAudioSource:
 
     def stop(self) -> None:
         self._running = False
+        self._sequence_id = 0
         self._queue.clear()
 
     def push_fake_frame(

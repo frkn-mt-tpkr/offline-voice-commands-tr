@@ -227,17 +227,25 @@ class MicrophoneAudioSource:
             self._stream = stream
             self._running = True
 
-    def stop(self) -> None:
-        """Ses akışını güvenli biçimde durdurur, kaynakları serbest bırakır ve kuyruğu temizler."""
+    def _stop_internal(self, preserve_calibration: bool = False) -> None:
+        """Akışı kapatır ve tüm DSP/OLA/Wiener/VAD/Pre-Roll/AGC tamponlarını sıfır artıkla temizler."""
         with self._switch_lock:
             self._running = False
             self._cleanup_stream()
             with self._condition:
                 self._queue.clear()
-                self._vad.clear_pre_roll()
+                self._sequence_id = 0
+                self._dc_blocker.reset()
+                self._denoiser.reset(preserve_noise_psd=preserve_calibration)
+                self._vad.reset(preserve_calibration=preserve_calibration)
+                self._agc.reset()
                 self._calibration_samples = None
                 self._calibration_target = 0
                 self._condition.notify_all()
+
+    def stop(self) -> None:
+        """Ses akışını güvenli biçimde durdurur, kaynakları serbest bırakır ve tüm tamponları sıfırlar."""
+        self._stop_internal(preserve_calibration=False)
 
     def switch_device(self, device_id: Optional[int | str]) -> None:
         """
@@ -373,7 +381,7 @@ class MicrophoneAudioSource:
                 self._calibration_samples = None
                 self._calibration_target = 0
             if started_temporarily:
-                self.stop()
+                self._stop_internal(preserve_calibration=True)
 
     def get_health_metrics(self) -> AudioHealthMetrics:
         """Canlı akustik ve kuyruk sağlığı telemetrisini (`AudioHealthMetrics`) döndürür."""
