@@ -646,6 +646,57 @@ class VoskSpeechRecognizer:
         """Birikmiş performans ve güven istatistiklerini sıfırlar."""
         self._metrics.reset()
 
+    def flush(self) -> Optional[RecognitionResult]:
+        """
+        Dinleme durdurulurken bekleyen (henüz nihai olmamış) konuşmayı `FinalResult()`
+        ile kapatıp `RecognitionResult(is_final=True)` döndürür; bekleyen konuşma yoksa
+        `None` döndürür ve dahili durumu temizler.
+        """
+        if not self._loaded or self._recognizer is None or not self._has_pending_speech:
+            self._has_pending_speech = False
+            self._partial_filter.reset()
+            return None
+
+        t0 = time.perf_counter()
+        self._has_pending_speech = False
+        self._partial_filter.reset()
+        try:
+            payload = json.loads(self._recognizer.FinalResult() or "{}")
+            if hasattr(self._recognizer, "Reset"):
+                self._recognizer.Reset()
+
+            text = str(payload.get("text", "")).strip()
+            if not text:
+                return None
+
+            norm_check = self.normalize_turkish(text)
+            if not norm_check.normalized_text:
+                return None
+
+            word_confs = self._extract_word_confidences(payload)
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            result = self._build_recognition_result(
+                raw_text=text,
+                is_final=True,
+                word_confidences=word_confs,
+                latency_ms=latency_ms,
+                rtf=None,
+            )
+            self._metrics.record_utterance(
+                is_low_confidence=(result.error_code == ErrorCode.LOW_CONFIDENCE),
+                latency_ms=latency_ms,
+                rtf=None,
+                record_timing=False,
+            )
+            return result
+        except Exception:
+            if hasattr(self._recognizer, "Reset"):
+                try:
+                    self._recognizer.Reset()
+                except Exception:
+                    pass
+            return None
+
     def reset(self) -> None:
         """Tanıyıcı durumunu ve kısmi metin kararlılık tamponunu sıfırlar."""
         self._has_pending_speech = False
