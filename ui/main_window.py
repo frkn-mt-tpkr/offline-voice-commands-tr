@@ -50,8 +50,8 @@ class MainWindow:
     ) -> None:
         self.root = root
         self.root.title("BİLKOD Proje 3 — Konuşmayı Yazıya ve Güvenli Komuta Dönüştürme")
-        self.root.geometry("1020x820")
-        self.root.minsize(860, 680)
+        self.root.geometry("960x660")
+        self.root.minsize(860, 560)
 
         self._devices = list(devices) if devices is not None else [
             "Varsayılan Mikrofon (16 kHz Mono)"
@@ -541,40 +541,45 @@ class MainWindow:
 
     def _update_confidence_label(self) -> None:
         score = self._confidence_var.get() / 100.0
-        self._set_confidence_badge(score)
+        label, _color = self._format_confidence(score)
+        self._confidence_label_var.set(label)
 
     def _on_confidence_changed(self, _value: str) -> None:
         self._update_confidence_label()
 
     def _set_confidence_badge(
-        self, confidence: Optional[float], blocked: bool = False
+        self,
+        confidence: Optional[float],
+        blocked: bool = False,
+        command_mode: bool = True,
     ) -> None:
+        label, color = self._format_confidence(
+            confidence, blocked=blocked, command_mode=command_mode
+        )
+        self.confidence_badge.configure(text=label, foreground=color)
+
+    @staticmethod
+    def _format_confidence(
+        confidence: Optional[float],
+        blocked: bool = False,
+        command_mode: bool = True,
+    ) -> Tuple[str, str]:
         if confidence is None:
-            self.confidence_badge.configure(
-                text="Güven: —", foreground="#315b76"
-            )
-            self._confidence_label_var.set("Skor: —")
-            return
+            return "Güven: —", "#315b76"
 
         if not math.isfinite(confidence) or not 0.0 <= confidence <= 1.0:
-            invalid_label = "Güven skoru geçersiz — İşlem Engellendi"
-            self.confidence_badge.configure(
-                text=invalid_label, foreground="#9b2c2c"
-            )
-            self._confidence_label_var.set(invalid_label)
-            return
+            return "Güven skoru geçersiz — İşlem Engellendi", "#9b2c2c"
 
         percent = max(0, min(100, round(confidence * 100)))
-        if blocked or confidence < 0.65:
+        if blocked or (command_mode and confidence < 0.65):
             label, color = "Düşük Güven — İşlem Engellendi", "#9b2c2c"
+        elif confidence < 0.65:
+            label, color = "Düşük Güven", "#9b2c2c"
         elif confidence >= 0.85:
             label, color = "Yüksek Güven", "#276749"
         else:
             label, color = "Orta Güven", "#975a16"
-        self.confidence_badge.configure(
-            text=f"%{percent} {label}", foreground=color
-        )
-        self._confidence_label_var.set(f"%{percent} {label}")
+        return f"%{percent} {label}", color
 
     def update_audio_level(
         self, rms_level: float, peak_level: float, is_clipped: bool
@@ -600,10 +605,37 @@ class MainWindow:
             return
 
         confidence = result.confidence
-        self._set_confidence_badge(
-            confidence,
-            blocked=result.error_code == ErrorCode.LOW_CONFIDENCE,
+        command_mode_enabled = self._command_mode_var.get()
+        is_low_confidence = result.error_code == ErrorCode.LOW_CONFIDENCE or (
+            confidence is not None
+            and math.isfinite(confidence)
+            and 0.0 <= confidence < 0.65
         )
+        badge_confidence = confidence
+        if (
+            command_mode_enabled
+            and is_low_confidence
+            and confidence is not None
+            and result.min_word_confidence is not None
+            and result.min_word_confidence < confidence
+        ):
+            badge_confidence = result.min_word_confidence
+        self._set_confidence_badge(
+            badge_confidence,
+            blocked=(
+                command_mode_enabled
+                and result.error_code == ErrorCode.LOW_CONFIDENCE
+            ),
+            command_mode=command_mode_enabled,
+        )
+        if (
+            not command_mode_enabled
+            and result.error_code == ErrorCode.LOW_CONFIDENCE
+        ):
+            if result.text:
+                self.append_final_text(result.text)
+            return
+
         if result.error_code is not None:
             if result.text:
                 self.append_final_text(result.text)
@@ -623,8 +655,18 @@ class MainWindow:
         ):
             if result.text:
                 self.append_final_text(result.text)
+            if (
+                not command_mode_enabled
+                and math.isfinite(confidence)
+                and 0.0 <= confidence < 0.65
+            ):
+                return
             self.show_error(ErrorCode.LOW_CONFIDENCE)
-            self._set_confidence_badge(confidence, blocked=True)
+            self._set_confidence_badge(
+                badge_confidence,
+                blocked=command_mode_enabled,
+                command_mode=command_mode_enabled,
+            )
             self._record_blocked()
             self.append_log(
                 f"[ENGELLENDİ] '{result.text}' -> Güven skoru düşük; komut çalıştırılmadı."
@@ -633,7 +675,7 @@ class MainWindow:
 
         if not result.text:
             return
-        if not self._command_mode_var.get():
+        if not command_mode_enabled:
             self.append_final_text(result.text)
             return
         if self._on_test_phrase is None:
@@ -648,6 +690,9 @@ class MainWindow:
         self._process_command_intent(intent, result.text)
 
     def show_error(self, error_code: ErrorCode) -> None:
+        if error_code in {ErrorCode.LOW_CONFIDENCE, ErrorCode.UNKNOWN_COMMAND}:
+            self._show_notice(_ERROR_MESSAGES[error_code])
+            return
         self.set_error(error_code)
 
     def _execute_stop_listening(self) -> str:
@@ -752,6 +797,8 @@ class MainWindow:
         if state == ListeningState.LISTENING:
             self.append_log("Mikrofon dinlemesi başlatıldı.")
         elif state == ListeningState.IDLE:
+            self.update_audio_level(0.0, 0.0, False)
+            self.set_partial_text("")
             self.append_log("Mikrofon dinlemesi durduruldu.")
         elif state == ListeningState.ERROR:
             self.append_log(f"[HATA] {status_text}")
@@ -759,7 +806,7 @@ class MainWindow:
             self.append_log(f"[DURUM] {status_text}")
 
     def set_error(self, error_code: ErrorCode, message: Optional[str] = None) -> None:
-        """Bilinen mikrofon, model ve tanıma hatalarını Türkçe durum etiketiyle gösterir."""
+        """Donanım ve model hatalarını Türkçe hata durumuyla gösterir."""
         self.set_listening_state(
             ListeningState.ERROR,
             message or _ERROR_MESSAGES.get(error_code, "Uyarı: Bir hata oluştu."),

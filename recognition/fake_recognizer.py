@@ -55,6 +55,7 @@ class FakeSpeechRecognizer:
         self._next_confidence: float = 0.92
         self._next_is_final: bool = True
         self._next_word_confidences: Optional[Tuple[Tuple[str, float], ...]] = None
+        self._pending_partial_text: str = ""
         self._partial_filter = PartialStabilityFilter(
             stability_frames=partial_stability_frames,
             min_partial_length=min_partial_length,
@@ -70,6 +71,7 @@ class FakeSpeechRecognizer:
             self._model_loaded = False
             return False
         self._model_loaded = True
+        self._pending_partial_text = ""
         self._partial_filter.reset()
         return True
 
@@ -141,6 +143,7 @@ class FakeSpeechRecognizer:
             return None
 
         if not self._next_is_final:
+            self._pending_partial_text = cleaned_text
             emitted = self._partial_filter.filter(cleaned_text, norm.normalized_text)
             elapsed_s = time.perf_counter() - t0
             latency_ms = round(elapsed_s * 1000.0, 3)
@@ -161,6 +164,7 @@ class FakeSpeechRecognizer:
                 rtf=rtf,
             )
 
+        self._pending_partial_text = ""
         self._partial_filter.reset()
         word_confs = (
             self._next_word_confidences
@@ -276,7 +280,63 @@ class FakeSpeechRecognizer:
         """Birikmiş performans istatistiklerini sıfırlar."""
         self._metrics.reset()
 
+    def flush(self) -> Optional[RecognitionResult]:
+        """
+        Dinleme durdurulurken bekleyen kısmi metni nihai `RecognitionResult(is_final=True)`
+        olarak döndürür; bekleyen konuşma yoksa `None` döner ve durumu temizler.
+        """
+        pending = self._pending_partial_text.strip()
+        self._pending_partial_text = ""
+        self._partial_filter.reset()
+
+        if not self._model_loaded or not pending:
+            return None
+
+        t0 = time.perf_counter()
+        norm = self.normalize_turkish(pending)
+        if not norm.normalized_text:
+            return None
+
+        word_confs = (
+            self._next_word_confidences
+            if self._next_word_confidences is not None
+            else self._default_word_confidences(pending, self._next_confidence)
+        )
+        avg_conf = (
+            round(sum(c for _, c in word_confs) / len(word_confs), 4)
+            if word_confs
+            else round(float(self._next_confidence), 4)
+        )
+        min_word_conf, err, err_msg = evaluate_confidence_guard(
+            word_confidences=word_confs,
+            avg_confidence=avg_conf,
+            min_confidence=self._min_confidence,
+            min_word_threshold=self._min_word_threshold,
+            is_final=True,
+            cleaned_text=pending,
+        )
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        self._metrics.record_utterance(
+            is_low_confidence=(err == ErrorCode.LOW_CONFIDENCE),
+            latency_ms=latency_ms,
+            rtf=None,
+            record_timing=False,
+        )
+        return RecognitionResult(
+            text=pending,
+            is_final=True,
+            confidence=avg_conf,
+            normalized=norm,
+            error_code=err,
+            error_message=err_msg,
+            word_confidences=word_confs,
+            min_word_confidence=min_word_conf,
+            latency_ms=latency_ms,
+            rtf=None,
+        )
+
     def reset(self) -> None:
+        self._pending_partial_text = ""
         self._partial_filter.reset()
         self._next_is_final = True
         self._next_word_confidences = None
